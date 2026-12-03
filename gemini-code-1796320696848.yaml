@@ -1,0 +1,36 @@
+name: Game Notice Bot
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"  # 10분마다 자동 실행
+  workflow_dispatch:        # GitHub에서 수동 테스트 실행 가능
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4 google-genai
+
+      - name: Check game notices
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          LOSTARK_API_KEY: ${{ secrets.LOSTARK_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python check_notices.py
+
+      - name: Save seen IDs
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add seen_ids.json
+          git diff --staged --quiet || (git commit -m "Update seen_ids" && git push)
