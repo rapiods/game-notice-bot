@@ -69,22 +69,28 @@ def extract_threads_from_json(obj, found: list[dict]) -> None:
 def fetch_mabinogi_mobile_notices() -> list[dict]:
     base_url = "https://mabinogimobile.nexon.com"
     json_threads: list[dict] = []
-    json_urls: list[str] = []
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+            context = browser.new_context(
+                locale="ko-KR",
+                timezone_id="Asia/Seoul",
                 user_agent=(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                )
+                ),
+            )
+            page = context.new_page()
+            page.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
             )
 
             def on_response(resp):
-                ctype = resp.headers.get("content-type", "")
-                if "json" in ctype:
-                    json_urls.append(resp.url)
+                if "json" in resp.headers.get("content-type", ""):
                     try:
                         extract_threads_from_json(resp.json(), json_threads)
                     except Exception:
@@ -93,13 +99,13 @@ def fetch_mabinogi_mobile_notices() -> list[dict]:
             page.on("response", on_response)
             page.goto(f"{base_url}/News/Notice", wait_until="networkidle", timeout=30000)
             page.wait_for_timeout(3000)
+            final_url = page.url
             page_title = page.title()
             html = page.content()
             browser.close()
 
         results, seen_ids = [], set()
 
-        # 1) 내부 JSON API에서 잡힌 경우
         for t in json_threads:
             full_url = f"{base_url}/News/Notice/{t['tid']}"
             if full_url in seen_ids:
@@ -113,7 +119,6 @@ def fetch_mabinogi_mobile_notices() -> list[dict]:
 
         soup = BeautifulSoup(html, "html.parser")
 
-        # 2) data-threadid 속성에서 잡힌 경우
         for el in soup.select("[data-threadid], [data-thread-id]"):
             tid = el.get("data-threadid") or el.get("data-thread-id")
             if not tid:
@@ -130,7 +135,6 @@ def fetch_mabinogi_mobile_notices() -> list[dict]:
             if len(results) >= 10:
                 return results
 
-        # 3) 일반 <a> 태그 (대소문자 무시)
         for a in soup.find_all("a", href=True):
             href = a["href"]
             if "/news/notice/" not in href.lower():
@@ -150,8 +154,10 @@ def fetch_mabinogi_mobile_notices() -> list[dict]:
                 return results
 
         if not results:
+            body_preview = " ".join(soup.get_text(" ", strip=True).split())[:300]
+            print(f"[마비노기 모바일 디버그] 최종 URL: {final_url}")
             print(f"[마비노기 모바일 디버그] 페이지 제목: {page_title}")
-            print(f"[마비노기 모바일 디버그] JSON URL 목록: {json_urls[:5]}")
+            print(f"[마비노기 모바일 디버그] 본문 일부: {body_preview}")
         return results
     except Exception as e:
         print(f"[마비노기 모바일] 조회 오류: {e}")
@@ -167,8 +173,22 @@ GAME_FETCHERS = {
 def get_page_html(url: str) -> str:
     if "nexon.com" in url:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+            context = browser.new_context(
+                locale="ko-KR",
+                timezone_id="Asia/Seoul",
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+            )
+            page = context.new_page()
+            page.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+            )
             page.goto(url, wait_until="networkidle", timeout=25000)
             page.wait_for_timeout(1500)
             html = page.content()
