@@ -6,13 +6,13 @@ import requests
 from bs4 import BeautifulSoup
 from google import genai
 from google.genai import types
+from playwright.sync_api import sync_playwright
 
 STATE_FILE = Path("seen_ids.json")
 WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
 LOSTARK_API_KEY = os.getenv("LOSTARK_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
-# 알림 받을 게임 및 키워드 설정 (비워두면 전체 공지 알림)
 ENABLED_GAMES = ["로스트아크", "마비노기 모바일"]
 KEYWORDS = ["점검", "업데이트", "완료"]  # 전체 공지를 받으려면 [] 로 변경
 
@@ -48,19 +48,28 @@ def fetch_lostark_notices() -> list[dict]:
             }
             for item in resp.json()[:10]
         ]
-    except Exception:
+    except Exception as e:
+        print(f"[로스트아크] 조회 오류: {e}")
         return []
 
 
 def fetch_mabinogi_mobile_notices() -> list[dict]:
     base_url = "https://mabinogimobile.nexon.com"
     try:
-        resp = requests.get(
-            f"{base_url}/News/Notice", headers={"User-Agent": "Mozilla/5.0"}, timeout=10
-        )
-        resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                )
+            )
+            page.goto(f"{base_url}/News/Notice", wait_until="networkidle", timeout=25000)
+            page.wait_for_timeout(2000)
+            html = page.content()
+            browser.close()
 
+        soup = BeautifulSoup(html, "html.parser")
         results, seen_hrefs = [], set()
         for a in soup.select("a[href*='/News/Notice/']"):
             href = a.get("href", "")
@@ -81,7 +90,8 @@ def fetch_mabinogi_mobile_notices() -> list[dict]:
             if len(results) >= 10:
                 break
         return results
-    except Exception:
+    except Exception as e:
+        print(f"[마비노기 모바일] 조회 오류: {e}")
         return []
 
 
@@ -91,11 +101,25 @@ GAME_FETCHERS = {
 }
 
 
+def get_page_html(url: str) -> str:
+    if "nexon.com" in url:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(url, wait_until="networkidle", timeout=25000)
+            page.wait_for_timeout(1500)
+            html = page.content()
+            browser.close()
+            return html
+    resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+    resp.raise_for_status()
+    return resp.text
+
+
 def summarize_notice(url: str) -> tuple[str, str]:
     try:
-        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-        resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
+        html = get_page_html(url)
+        soup = BeautifulSoup(html, "html.parser")
         body = (
             soup.select_one(".fr-view")
             or soup.select_one(".board_view")
@@ -147,12 +171,12 @@ def summarize_notice(url: str) -> tuple[str, str]:
 def pick_color(title: str, category: str) -> int:
     text = f"{category} {title}"
     if "완료" in text:
-        return 0x2ECC71  # 초록
+        return 0x2ECC71
     if "점검" in text:
-        return 0xE67E22  # 주황
+        return 0xE67E22
     if "업데이트" in text or "패치" in text:
-        return 0x3498DB  # 파랑
-    return 0x95A5A6      # 회색
+        return 0x3498DB
+    return 0x95A5A6
 
 
 def send_webhook(game_name: str, item: dict, one_line: str, detail: str) -> None:
@@ -171,7 +195,10 @@ def send_webhook(game_name: str, item: dict, one_line: str, detail: str) -> None
             {"name": "상세 내용 (클릭해서 보기)", "value": f"||{detail}||", "inline": False}
         ]
 
-    requests.post(WEBHOOK_URL, json={"embeds": [embed]}, timeout=10)
+    for url in WEBHOOK_URL.split(","):
+        url = url.strip()
+        if url:
+            requests.post(url, json={"embeds": [embed]}, timeout=10)
 
 
 def main() -> None:
@@ -184,11 +211,11 @@ def main() -> None:
             continue
 
         notices = fetcher()
+        print(f"[{game_name}] 수집된 글 수: {len(notices)}")
         if not notices:
             continue
 
         known_ids = state.get(game_name, [])
-        # 첫 실행 시 기존 글 도배 방지용 초기화
         if not known_ids:
             state[game_name] = [n["id"] for n in notices]
             changed = True
