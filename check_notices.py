@@ -53,8 +53,24 @@ def fetch_lostark_notices() -> list[dict]:
         return []
 
 
+def extract_threads_from_json(obj, found: list[dict]) -> None:
+    if isinstance(obj, dict):
+        tid = obj.get("threadId") or obj.get("ThreadId") or obj.get("articleId")
+        title = obj.get("title") or obj.get("Title") or obj.get("subject")
+        if tid and title and isinstance(title, str):
+            found.append({"tid": str(tid), "title": title.strip()})
+        for v in obj.values():
+            extract_threads_from_json(v, found)
+    elif isinstance(obj, list):
+        for item in obj:
+            extract_threads_from_json(item, found)
+
+
 def fetch_mabinogi_mobile_notices() -> list[dict]:
     base_url = "https://mabinogimobile.nexon.com"
+    json_threads: list[dict] = []
+    json_urls: list[str] = []
+
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
@@ -64,31 +80,78 @@ def fetch_mabinogi_mobile_notices() -> list[dict]:
                     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 )
             )
-            page.goto(f"{base_url}/News/Notice", wait_until="networkidle", timeout=25000)
-            page.wait_for_timeout(2000)
+
+            def on_response(resp):
+                ctype = resp.headers.get("content-type", "")
+                if "json" in ctype:
+                    json_urls.append(resp.url)
+                    try:
+                        extract_threads_from_json(resp.json(), json_threads)
+                    except Exception:
+                        pass
+
+            page.on("response", on_response)
+            page.goto(f"{base_url}/News/Notice", wait_until="networkidle", timeout=30000)
+            page.wait_for_timeout(3000)
+            page_title = page.title()
             html = page.content()
             browser.close()
 
+        results, seen_ids = [], set()
+
+        # 1) 내부 JSON API에서 잡힌 경우
+        for t in json_threads:
+            full_url = f"{base_url}/News/Notice/{t['tid']}"
+            if full_url in seen_ids:
+                continue
+            seen_ids.add(full_url)
+            title = t["title"]
+            category = "점검" if "점검" in title else ("업데이트" if "업데이트" in title else "공지")
+            results.append({"id": full_url, "title": title, "url": full_url, "category": category})
+            if len(results) >= 10:
+                return results
+
         soup = BeautifulSoup(html, "html.parser")
-        results, seen_hrefs = [], set()
-        for a in soup.select("a[href*='/News/Notice/']"):
-            href = a.get("href", "")
-            if not href or href in seen_hrefs:
+
+        # 2) data-threadid 속성에서 잡힌 경우
+        for el in soup.select("[data-threadid], [data-thread-id]"):
+            tid = el.get("data-threadid") or el.get("data-thread-id")
+            if not tid:
+                continue
+            full_url = f"{base_url}/News/Notice/{tid}"
+            if full_url in seen_ids:
+                continue
+            title = " ".join(el.get_text(" ", strip=True).split())
+            if not title or len(title) < 4:
+                continue
+            seen_ids.add(full_url)
+            category = "점검" if "점검" in title else ("업데이트" if "업데이트" in title else "공지")
+            results.append({"id": full_url, "title": title, "url": full_url, "category": category})
+            if len(results) >= 10:
+                return results
+
+        # 3) 일반 <a> 태그 (대소문자 무시)
+        for a in soup.find_all("a", href=True):
+            href = a["href"]
+            if "/news/notice/" not in href.lower():
                 continue
             if "?" in href and "headlineId" not in href:
+                continue
+            full_url = href if href.startswith("http") else f"{base_url}{href}"
+            if full_url in seen_ids:
                 continue
             title = " ".join(a.get_text(" ", strip=True).split())
             if not title or len(title) < 4:
                 continue
-
-            seen_hrefs.add(href)
-            full_url = href if href.startswith("http") else f"{base_url}{href}"
+            seen_ids.add(full_url)
             category = "점검" if "점검" in title else ("업데이트" if "업데이트" in title else "공지")
-            results.append(
-                {"id": full_url, "title": title, "url": full_url, "category": category}
-            )
+            results.append({"id": full_url, "title": title, "url": full_url, "category": category})
             if len(results) >= 10:
-                break
+                return results
+
+        if not results:
+            print(f"[마비노기 모바일 디버그] 페이지 제목: {page_title}")
+            print(f"[마비노기 모바일 디버그] JSON URL 목록: {json_urls[:5]}")
         return results
     except Exception as e:
         print(f"[마비노기 모바일] 조회 오류: {e}")
